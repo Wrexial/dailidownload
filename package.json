@@ -1,5 +1,5 @@
 {
-  "name": "dailydownloader",
+  "name": "dailidownload",
   "version": "1.0.0",
   "private": true,
   "description": "Ad-free Dailymotion video downloader (Netlify site + functions)",

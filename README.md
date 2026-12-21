@@ -1,6 +1,8 @@
-# DailyDownloader
+# DailiDownload
 
 An ad-free Dailymotion video downloader. Paste a Dailymotion link, pick a quality, and save the video as an MP4. No ads, no popups, no trackers, no accounts.
+
+Live site: https://dailidownload.netlify.app
 
 ## How it works
 

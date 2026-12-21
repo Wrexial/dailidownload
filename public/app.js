@@ -1,4 +1,4 @@
-// DailyDownloader frontend
+// DailiDownload frontend
 // Resolves a Dailymotion video, downloads HLS segments through the same-origin
 // proxy, and remuxes MPEG-TS -> MP4 in the browser with ffmpeg.wasm.
 
