@@ -25,6 +25,7 @@ const els = {
   progressFill: $('#progress-fill'),
   progressDetail: $('#progress-detail'),
   cancelBtn: $('#cancel-btn'),
+  saveLink: $('#save-link'),
 };
 
 const state = {
@@ -35,6 +36,7 @@ const state = {
   phase: null, // 'download' | 'convert' | null
   ffmpeg: null,
   ffmpegPromise: null,
+  lastDownloadUrl: null,
 };
 
 // ---------- Helpers ----------
@@ -107,6 +109,16 @@ function setProgress(status, percent, detail = '', mode = 'active') {
   els.progressDetail.textContent = detail || '';
 }
 
+function clearSaveLink() {
+  els.saveLink.hidden = true;
+  els.saveLink.removeAttribute('href');
+  els.saveLink.removeAttribute('download');
+  if (state.lastDownloadUrl) {
+    URL.revokeObjectURL(state.lastDownloadUrl);
+    state.lastDownloadUrl = null;
+  }
+}
+
 function resetProgress() {
   els.progressPanel.hidden = true;
   els.progressPanel.classList.remove('active', 'done');
@@ -115,6 +127,7 @@ function resetProgress() {
   els.progressStatus.textContent = '';
   els.progressDetail.textContent = '';
   els.progressTrack.setAttribute('aria-valuenow', '0');
+  clearSaveLink();
 }
 
 function setBusy(busy) {
@@ -488,7 +501,16 @@ async function remuxToMp4(tsData, onStatus) {
 // ---------- Download flow ----------
 
 function saveBlob(blob, filename) {
+  clearSaveLink();
   const url = URL.createObjectURL(blob);
+  state.lastDownloadUrl = url;
+
+  // Persistent manual link in case the browser blocks the automatic download.
+  els.saveLink.href = url;
+  els.saveLink.download = filename;
+  els.saveLink.textContent = `Save ${filename.endsWith('.mp4') ? 'MP4' : 'file'}`;
+  els.saveLink.hidden = false;
+
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;
@@ -496,7 +518,6 @@ function saveBlob(blob, filename) {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 async function startDownload() {
@@ -508,6 +529,7 @@ async function startDownload() {
   state.abort = new AbortController();
   const signal = state.abort.signal;
   state.phase = 'download';
+  clearSaveLink();
   setBusy(true);
   setProgress('Preparing…', 0);
 
@@ -578,7 +600,7 @@ async function startDownload() {
 
     const sizeText = formatBytes(blob.size);
     setProgress(
-      'Download ready — check your downloads',
+      'Download ready — if it did not start, use the Save button',
       100,
       fallbackNote ? `${filename} · ${sizeText} — ${fallbackNote}` : `${filename} · ${sizeText}`,
       'done'

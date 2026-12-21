@@ -479,6 +479,23 @@ body {
   overflow-wrap: anywhere;
 }
 
+.progress-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.save-link {
+  text-decoration: none;
+  height: 34px;
+  padding: 0 16px;
+  border-radius: var(--radius-sm);
+  font-size: 0.83rem;
+  color: #fff;
+  opacity: 1;
+}
+
 /* ---------- Features ---------- */
 
 .features {
