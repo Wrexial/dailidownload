@@ -1,0 +1,22 @@
+[build]
+  publish = "public"
+  functions = "netlify/functions"
+
+[functions]
+  node_bundler = "esbuild"
+
+# Bundle the static Linux curl binary used by /api/resolve to fetch
+# Dailymotion's manifest playlist (Dailymotion blocks Node's TLS fingerprint).
+[functions.resolve]
+  included_files = ["netlify/bin/curl-linux-x86_64"]
+
+[[headers]]
+  for = "/vendor/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
