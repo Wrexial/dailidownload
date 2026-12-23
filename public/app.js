@@ -82,6 +82,7 @@ function formatBytes(bytes) {
 }
 
 function estimateVariantBytes(video, variant) {
+  if (Number.isFinite(variant?.size) && variant.size > 0) return variant.size;
   const duration = Number(video?.duration);
   if (!Number.isFinite(duration) || duration <= 0) return null;
   if (!variant?.bandwidth) return null;
@@ -188,16 +189,15 @@ async function apiResolve(input) {
 }
 
 function variantChipParts(variant, index) {
-  if (variant.kind === 'file' && !variant.height) {
-    const label = (variant.ext || 'mp4').toUpperCase();
-    const subParts = [];
-    if (variant.bandwidth) subParts.push(`${(variant.bandwidth / 1_000_000).toFixed(1)} Mbps`);
-    return { main: label, sub: subParts.join(' · ') };
-  }
-  const main = variant.height ? `${variant.height}p` : variant.name ? `${variant.name}p` : `Source ${index + 1}`;
   const subParts = [];
   if (variant.width && variant.height) subParts.push(`${variant.width}×${variant.height}`);
   if (variant.bandwidth) subParts.push(`${(variant.bandwidth / 1_000_000).toFixed(1)} Mbps`);
+  if (Number.isFinite(variant.size) && variant.size > 0) subParts.push(formatBytes(variant.size));
+  if (variant.kind === 'file' && !variant.height) {
+    const label = (variant.ext || 'mp4').toUpperCase();
+    return { main: label, sub: subParts.join(' · ') };
+  }
+  const main = variant.height ? `${variant.height}p` : variant.name ? `${variant.name}p` : `Source ${index + 1}`;
   return { main, sub: subParts.join(' · ') };
 }
 

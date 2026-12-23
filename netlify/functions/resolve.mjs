@@ -320,64 +320,155 @@ function extractTitle(html) {
   );
 }
 
+function isMediaUrl(parsed) {
+  const full = parsed.pathname + parsed.search;
+  return MEDIA_EXT_RE.test(parsed.pathname) || /\.m3u8/i.test(full);
+}
+
+function parseJsonLdVideos(html) {
+  const videos = [];
+  const re = /<script[^>]+type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let m;
+  while ((m = re.exec(html))) {
+    let data = null;
+    try {
+      data = JSON.parse(m[1].trim());
+    } catch {
+      try {
+        data = JSON.parse(decodeText(m[1]).trim());
+      } catch {
+        continue;
+      }
+    }
+    const visit = (node, depth = 0) => {
+      if (!node || depth > 6) return;
+      if (Array.isArray(node)) {
+        for (const item of node) visit(item, depth + 1);
+        return;
+      }
+      if (typeof node !== 'object') return;
+      const types = Array.isArray(node['@type']) ? node['@type'] : [node['@type']];
+      const isVideo = types.some(
+        (t) => typeof t === 'string' && /^(?:VideoObject|Video)$/i.test(t)
+      );
+      if (isVideo) videos.push(node);
+      for (const key of ['@graph', 'video', 'associatedMedia', 'mainEntity', 'mainEntityOfPage', 'hasPart']) {
+        if (node[key]) visit(node[key], depth + 1);
+      }
+    };
+    visit(data);
+  }
+  return videos;
+}
+
+/**
+ * Extract candidate media URLs from a page, split into:
+ *  - strong: explicitly declared primary video sources (JSON-LD VideoObject,
+ *    og:video/twitter:player:stream, <video>/<source> tags), in document order.
+ *  - weak: anything that merely looks like a media URL somewhere in the page's
+ *    HTML/JS (can include previews, ads and related clips).
+ */
 function extractFromPage(html, pageUrl) {
   const decoded = decodeText(html);
-  const candidates = new Set();
+  const strong = [];
+  const weak = [];
+  const pages = [];
+  const strongSet = new Set();
 
-  const tryAdd = (raw) => {
-    if (!raw) return;
-    let value = decodeAttr(raw).replace(/^["']|["']$/g, '');
-    if (!value || value.length > 4000) return;
-    if (/^(?:data|javascript|blob|mailto):/i.test(value)) return;
+  const normalize = (raw) => {
+    if (!raw) return null;
+    const value = decodeAttr(raw).replace(/^["']|["']$/g, '');
+    if (!value || value.length > 4000) return null;
+    if (/^(?:data|javascript|blob|mailto):/i.test(value)) return null;
     let resolved;
     try {
-      resolved = new URL(value, pageUrl).href;
+      resolved = new URL(value, pageUrl);
     } catch {
-      return;
+      return null;
     }
-    if (!/^https?:/i.test(resolved)) return;
-    let parsed;
-    try {
-      parsed = new URL(resolved);
-    } catch {
-      return;
-    }
-    if (isYoutubeUrl(parsed.href)) return;
-    if (isDailymotionUrl(parsed.href)) return; // handled by the dedicated extractor
-    const full = parsed.pathname + parsed.search;
-    if (!MEDIA_EXT_RE.test(parsed.pathname) && !/\.m3u8/i.test(full)) return;
-    candidates.add(parsed.href);
+    if (!/^https?:$/.test(resolved.protocol)) return null;
+    if (isYoutubeUrl(resolved.href)) return null;
+    if (isDailymotionUrl(resolved.href)) return null; // handled by the dedicated extractor
+    return resolved;
   };
 
-  // Absolute URLs anywhere in (decoded) HTML/JS.
+  const addStrong = (raw) => {
+    const parsed = normalize(raw);
+    if (!parsed) return;
+    if (isMediaUrl(parsed)) {
+      if (!strongSet.has(parsed.href)) {
+        strongSet.add(parsed.href);
+        strong.push(parsed.href);
+      }
+    } else if (!pages.includes(parsed.href)) {
+      // e.g. og:video pointing at an embedded player page.
+      pages.push(parsed.href);
+    }
+  };
+
+  const addWeak = (raw) => {
+    const parsed = normalize(raw);
+    if (!parsed || !isMediaUrl(parsed)) return;
+    if (strongSet.has(parsed.href)) return;
+    if (!weak.includes(parsed.href)) weak.push(parsed.href);
+  };
+
+  // 1. JSON-LD VideoObject contentUrl/embedUrl (most explicit signal).
+  for (const video of parseJsonLdVideos(html)) {
+    if (typeof video.contentUrl === 'string') addStrong(video.contentUrl);
+    if (typeof video.embedUrl === 'string') addStrong(video.embedUrl);
+  }
+
+  // 2. Open Graph / Twitter player metadata.
+  for (const prop of ['og:video:secure_url', 'og:video:url', 'og:video', 'twitter:player:stream']) {
+    const value = metaContent(html, [prop]);
+    if (value) addStrong(value);
+  }
+
+  // 3. <video> element src and <source> children, in document order.
+  const tagRe = /<video\b[^>]*>/gi;
+  let tag;
+  while ((tag = tagRe.exec(html))) {
+    const selfSrc = tag[0].match(/\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    if (selfSrc) addStrong(selfSrc[1] ?? selfSrc[2]);
+    // Collect <source> tags until the closing </video>.
+    const after = html.slice(tagRe.lastIndex);
+    const closeIdx = after.search(/<\/video\s*>/i);
+    const body = closeIdx >= 0 ? after.slice(0, closeIdx) : after.slice(0, 4000);
+    const sourceRe = /<source\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+    let source;
+    while ((source = sourceRe.exec(body))) {
+      addStrong(source[1] ?? source[2]);
+    }
+  }
+  // 4. Weak scan: absolute URLs anywhere in HTML/JS.
   const absRe = /https?:\/\/[^\s"'<>\\`]+/gi;
   let m;
   while ((m = absRe.exec(decoded))) {
-    const raw = m[0].replace(/[),.;]+$/, '');
-    tryAdd(raw);
+    addWeak(m[0].replace(/[),.;]+$/, ''));
   }
 
   // Quoted/relative URLs with media extensions.
   const relRe =
     /(?:"|'|=)([^"'\s<>]*?(?:\.m3u8|\.mp4|\.m4v|\.webm|\.mov|\.ogv)(?:\?[^"'\s<>]*)?)(?="|'|$)/gi;
   while ((m = relRe.exec(decoded))) {
-    tryAdd(m[1]);
+    addWeak(m[1]);
   }
 
-  // Common player config fields that are not extension-based.
-  const cfgRe = /["'](?:file|src|url|hls|dash|video_url|videoUrl|contentUrl)["']\s*:\s*["']([^"']+)["']/gi;
+  // Common player config fields.
+  const cfgRe =
+    /["'](?:file|src|url|hls|video_url|videoUrl|contentUrl)["']\s*:\s*["']([^"']+)["']/gi;
   while ((m = cfgRe.exec(decoded))) {
-    tryAdd(m[1]);
+    addWeak(m[1]);
   }
 
-  // Direct media elements and meta tags, even without extensions.
-  const attrRe =
-    /<(?:video|source|meta)[^>]+?(?:src|content)\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
-  while ((m = attrRe.exec(html))) {
-    tryAdd(m[1] ?? m[2]);
+  // 5. Embedded player pages (iframes + og:video player URLs).
+  const iframes = extractIframes(html, pageUrl);
+  for (const frame of iframes) {
+    if (!pages.includes(frame)) pages.push(frame);
   }
 
-  return { candidates: [...candidates], decoded };
+  return { strong, weak, pages: pages.slice(0, 4) };
 }
 
 function extractIframes(html, pageUrl) {
@@ -524,6 +615,156 @@ async function fetchHtmlSafe(url) {
   return null;
 }
 
+async function safeFetch(url, { method = 'GET', headers = {}, timeout = 12_000 } = {}) {
+  let current;
+  try {
+    current = await assertPublicUrl(url);
+  } catch {
+    return null;
+  }
+  for (let hop = 0; hop < 4; hop++) {
+    let res;
+    try {
+      res = await fetch(current.href, {
+        method,
+        headers: { 'User-Agent': UA, ...headers },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeout),
+      });
+    } catch {
+      return null;
+    }
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      try {
+        await res.body?.cancel();
+      } catch {
+        /* ignore */
+      }
+      if (!location) return res;
+      try {
+        current = await assertPublicUrl(new URL(location, current.href).href);
+      } catch {
+        return null;
+      }
+      continue;
+    }
+    return res;
+  }
+  return null;
+}
+
+function classifyContentType(contentType) {
+  const type = String(contentType || '').toLowerCase();
+  if (!type) return 'unknown';
+  if (/^(?:video|audio)\//.test(type) || /octet-stream|binary\//.test(type)) return 'media';
+  if (/mpegurl/.test(type)) return 'hls';
+  if (/html|json|image\/|text\/|javascript|css|xml/.test(type)) return 'other';
+  return 'unknown';
+}
+
+/**
+ * Lightweight HEAD + Range probe to verify a direct media URL and get its size.
+ * Returns { ok, size, contentType }. When the server cannot be probed we keep
+ * the candidate (ok: true) rather than dropping a potentially valid stream.
+ */
+async function probeMedia(url, referer) {
+  const headers = { Accept: '*/*' };
+  if (referer) headers.Referer = referer;
+
+  let size = 0;
+  let contentType = '';
+
+  const head = await safeFetch(url, { method: 'HEAD', headers, timeout: 8000 });
+  if (head) {
+    contentType = head.headers.get('content-type') || '';
+    size = Number(head.headers.get('content-length')) || 0;
+    try {
+      await head.body?.cancel();
+    } catch {
+      /* ignore */
+    }
+    if (head.ok) {
+      const kind = classifyContentType(contentType);
+      if (kind === 'other') return { ok: false, size: 0, contentType };
+      if (kind === 'media' || kind === 'hls') return { ok: true, size, contentType };
+      if (size > 0) return { ok: true, size, contentType };
+    }
+  }
+
+  // Range GET fallback (many CDNs reject HEAD).
+  const res = await safeFetch(url, {
+    headers: { ...headers, Range: 'bytes=0-1023' },
+    timeout: 10_000,
+  });
+  if (!res) return { ok: true, size, contentType };
+  if (!res.ok) {
+    try {
+      await res.body?.cancel();
+    } catch {
+      /* ignore */
+    }
+    return { ok: true, size, contentType };
+  }
+
+  contentType = res.headers.get('content-type') || contentType;
+  const range = res.headers.get('content-range') || '';
+  const total = range.match(/\/(\d+)\s*$/)?.[1];
+  if (total) size = Number(total);
+  else if (!size) size = Number(res.headers.get('content-length')) || 0;
+
+  // Sniff the first bytes if the content type is inconclusive (some servers
+  // serve a 200 HTML error page for missing files).
+  let sniff = '';
+  try {
+    if (res.body) {
+      const reader = res.body.getReader();
+      const first = await reader.read();
+      if (first?.value?.byteLength) {
+        sniff = new TextDecoder('utf-8', { fatal: false })
+          .decode(first.value.subarray(0, 512))
+          .trim()
+          .toLowerCase();
+      }
+      try {
+        await reader.cancel();
+      } catch {
+        /* ignore */
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+
+  const kind = classifyContentType(contentType);
+  if (kind === 'other') return { ok: false, size: 0, contentType };
+  if (kind === 'unknown') {
+    if (/^<(?:!doctype|html|head|body|\?xml)/.test(sniff) || sniff.includes('<html')) {
+      return { ok: false, size: 0, contentType };
+    }
+  }
+  return { ok: true, size, contentType };
+}
+
+function ageSort(a, b) {
+  return (
+    (b.height || 0) - (a.height || 0) ||
+    (b.size || 0) - (a.size || 0) ||
+    (b.bandwidth || 0) - (a.bandwidth || 0)
+  );
+}
+
+function parseIsoDuration(value) {
+  if (typeof value !== 'string') return null;
+  const m = value
+    .trim()
+    .match(/^P(?:(\d+(?:\.\d+)?)D)?(?:T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?$/i);
+  if (!m) return null;
+  const [, d, h, min, sec] = m.map((x) => (x ? Number.parseFloat(x) : 0));
+  const total = (d || 0) * 86400 + (h || 0) * 3600 + (min || 0) * 60 + (sec || 0);
+  return total > 0 ? total : null;
+}
+
 async function resolveGeneric(inputUrl) {
   let startUrl;
   try {
@@ -546,40 +787,49 @@ async function resolveGeneric(inputUrl) {
     );
   }
 
-  const candidates = [];
-  const seenCandidates = new Set();
-  const addCandidate = (u) => {
-    if (!u || seenCandidates.has(u)) return;
-    seenCandidates.add(u);
-    candidates.push(u);
-  };
+  const referer = page.finalUrl || startUrl.href;
+
+  // Build an ordered candidate list, preferring explicitly declared primary
+  // video sources over generic page-wide URL matches. We try tiers in order
+  // and stop at the first tier that yields playable streams.
+  const tiers = []; // array of { urls: string[], referer: string }
 
   if (page.direct) {
-    addCandidate(page.finalUrl);
+    tiers.push({ urls: [page.finalUrl], referer });
   } else {
     const extracted = extractFromPage(page.html, page.finalUrl);
-    for (const c of extracted.candidates) addCandidate(c);
+    if (extracted.strong.length) {
+      tiers.push({ urls: extracted.strong, referer });
+    }
 
-    // If the page itself has no playable media, look inside embedded iframes
-    // (common for blogs/aggregators that embed a player page).
-    if (!candidates.length) {
-      const iframes = extractIframes(page.html, page.finalUrl);
-      for (const frameUrl of iframes) {
-        let framePage;
-        try {
-          framePage = await fetchHtmlSafe(frameUrl);
-        } catch {
-          continue;
-        }
-        if (!framePage?.html) continue;
-        const frameExtract = extractFromPage(framePage.html, framePage.finalUrl);
-        for (const c of frameExtract.candidates) addCandidate(c);
-        if (candidates.length) break;
+    // Look inside embedded player pages/iframes (one level deep).
+    const frameTiers = [];
+    for (const frameUrl of extracted.pages) {
+      let framePage;
+      try {
+        framePage = await fetchHtmlSafe(frameUrl);
+      } catch {
+        continue;
       }
+      if (!framePage?.html) continue;
+      const frameExtract = extractFromPage(framePage.html, framePage.finalUrl);
+      const frameReferer = framePage.finalUrl || frameUrl;
+      if (frameExtract.strong.length) {
+        frameTiers.push({ urls: frameExtract.strong, referer: frameReferer });
+      } else if (frameExtract.weak.length) {
+        frameTiers.push({ urls: frameExtract.weak, referer: frameReferer });
+      }
+    }
+    tiers.push(...frameTiers.slice(0, 2));
+
+    // Last resort: anything that looks like a media URL in the page source,
+    // filtered/probed below so ads & images don't get through.
+    if (extracted.weak.length) {
+      tiers.push({ urls: extracted.weak, referer });
     }
   }
 
-  if (!candidates.length) {
+  if (!tiers.length) {
     return json(
       {
         error: 'no_streams',
@@ -590,69 +840,105 @@ async function resolveGeneric(inputUrl) {
     );
   }
 
-  const referer = page.finalUrl || startUrl.href;
   const variants = [];
   const seenVariantUrls = new Set();
-  const addVariant = (v) => {
+  const addVariant = (v, variantReferer) => {
     if (!v?.url || seenVariantUrls.has(v.url)) return;
     seenVariantUrls.add(v.url);
-    v.referer = referer;
+    v.referer = variantReferer;
     variants.push(v);
   };
 
-  for (const candidate of candidates) {
-    let parsed;
-    try {
-      parsed = await assertPublicUrl(candidate);
-    } catch {
-      continue;
-    }
-    const isHls = HLS_RE.test(parsed.pathname + parsed.search) || /m3u8/i.test(parsed.pathname);
-    const extMatch = parsed.pathname.match(/\.(mp4|m4v|webm|mov|ogv|ogg|mkv)$/i);
+  for (const tier of tiers) {
+    const tierVariants = [];
+    const seenTierUrls = new Set();
+    const addTierVariant = (v) => {
+      if (!v?.url || seenTierUrls.has(v.url) || seenVariantUrls.has(v.url)) return;
+      seenTierUrls.add(v.url);
+      v.referer = tier.referer;
+      tierVariants.push(v);
+    };
 
-    if (isHls) {
-      const text = await fetchTextSafe(parsed.href, referer);
-      if (!text || !text.includes('#EXTM3U')) continue;
-      const masterVariants = parseMasterPlaylist(text, parsed.href);
-      if (masterVariants.length) {
-        for (const v of masterVariants) addVariant(v);
-      } else if (text.includes('#EXTINF')) {
-        addVariant({
-          url: parsed.href,
-          kind: 'hls',
-          duration: playlistDuration(text) || undefined,
-        });
+    const uniqueUrls = [...new Set(tier.urls)].slice(0, 12);
+    // Probe direct files in parallel, keep input order for result building.
+    const probes = await Promise.all(
+      uniqueUrls.map(async (candidate) => {
+        let parsed;
+        try {
+          parsed = await assertPublicUrl(candidate);
+        } catch {
+          return null;
+        }
+        const isHls = /\.m3u8/i.test(parsed.pathname + parsed.search);
+        if (isHls) return { parsed, isHls: true };
+        return { parsed, isHls: false, probe: await probeMedia(parsed.href, tier.referer) };
+      })
+    );
+
+    for (const item of probes) {
+      if (!item) continue;
+      const { parsed, isHls } = item;
+      if (isHls) {
+        const text = await fetchTextSafe(parsed.href, tier.referer);
+        if (!text || !text.includes('#EXTM3U')) continue;
+        const masterVariants = parseMasterPlaylist(text, parsed.href);
+        if (masterVariants.length) {
+          for (const v of masterVariants) addTierVariant(v);
+        } else if (text.includes('#EXTINF')) {
+          addTierVariant({
+            url: parsed.href,
+            kind: 'hls',
+            duration: playlistDuration(text) || undefined,
+          });
+        }
+        continue;
       }
-    } else if (extMatch) {
+      const probe = item.probe;
+      if (!probe || !probe.ok) continue;
+      const extMatch = parsed.pathname.match(/\.(mp4|m4v|webm|mov|ogv|ogg|mkv)$/i);
+      if (!extMatch) continue;
       const ext = extMatch[1].toLowerCase();
-      addVariant({
+      addTierVariant({
         url: parsed.href,
         kind: 'file',
         ext,
         height: guessHeight(parsed.href),
+        size: probe.size || undefined,
       });
+    }
+
+    if (tierVariants.length) {
+      tierVariants.sort(ageSort);
+      for (const v of tierVariants) addVariant(v, tier.referer);
+      break; // use the most specific tier that works
     }
   }
 
   if (!variants.length) {
     return json(
-      { error: 'no_streams', message: 'No downloadable streams were found for that video.' },
+      { error: 'no_streams', message: 'No downloadable streams were found for this video.' },
       422
     );
   }
 
-  variants.sort(
-    (a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0)
-  );
+  variants.sort(ageSort);
 
   const html = page.html || '';
-  const title = extractTitle(html) || guessTitleFromUrl(startUrl.href);
+  const jsonLdVideo = parseJsonLdVideos(html)[0] || null;
+  const ldTitle = typeof jsonLdVideo?.name === 'string' ? jsonLdVideo.name : null;
+  const ldThumbRaw =
+    typeof jsonLdVideo?.thumbnailUrl === 'string'
+      ? jsonLdVideo.thumbnailUrl
+      : Array.isArray(jsonLdVideo?.thumbnailUrl)
+        ? jsonLdVideo.thumbnailUrl[0]
+        : null;
+  const title = extractTitle(html) || ldTitle || guessTitleFromUrl(startUrl.href);
   const thumbnail = metaContent(html, [
     'og:image',
     'twitter:image',
     'thumbnailUrl',
     'image',
-  ]);
+  ]) || ldThumbRaw;
   let resolvedThumb = null;
   if (thumbnail) {
     try {
@@ -665,8 +951,17 @@ async function resolveGeneric(inputUrl) {
     metaContent(html, ['og:video:duration', 'video:duration', 'duration']) ||
     html.match(/"duration"\s*:\s*"?(\d+(?:\.\d+)?)"?/i)?.[1] ||
     null;
-  const duration = Number.parseFloat(durationRaw);
-  const author = metaContent(html, ['author', 'og:site_name', 'twitter:site']);
+  let duration = Number.parseFloat(durationRaw);
+  if (!Number.isFinite(duration) || duration <= 0) {
+    duration = parseIsoDuration(jsonLdVideo?.duration) || NaN;
+  }
+  const ldAuthor =
+    typeof jsonLdVideo?.author === 'string'
+      ? jsonLdVideo.author
+      : typeof jsonLdVideo?.author?.name === 'string'
+        ? jsonLdVideo.author.name
+        : null;
+  const author = metaContent(html, ['author', 'og:site_name', 'twitter:site']) || ldAuthor;
 
   return json({
     id: null,
