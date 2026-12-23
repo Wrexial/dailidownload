@@ -279,6 +279,10 @@ body {
   display: block;
 }
 
+.thumb-wrap img[hidden] {
+  display: none;
+}
+
 .badge {
   position: absolute;
   right: 8px;

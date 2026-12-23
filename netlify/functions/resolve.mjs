@@ -1,4 +1,6 @@
-// Resolve a Dailymotion video into downloadable stream variants.
+// Resolve a video page URL into downloadable stream variants.
+// Supports Dailymotion (via its metadata API) and generic sites (by scanning
+// the page/iframes for HLS playlists and direct video files).
 // Runs as a Netlify Function v2 (Web Request/Response API).
 
 import { execFile } from 'node:child_process';
@@ -7,6 +9,7 @@ import { existsSync, copyFileSync, chmodSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
+import { assertPublicUrl } from '../lib/url-safety.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -22,10 +25,9 @@ const DM_HEADERS = {
 
 export const config = { path: '/api/resolve' };
 
-// Dailymotion's manifest host (cdndirector.dailymotion.com) rejects Node's TLS
-// fingerprint with 403 E005, while curl gets through. So the master playlist is
-// fetched with curl: the bundled static Linux binary in production, or the
-// system curl during local development. Everything else uses regular fetch.
+// Some CDNs (notably Dailymotion's) reject Node's TLS fingerprint with 403,
+// while curl gets through. We keep a bundled static Linux curl binary for
+// production and fall back to the system curl in local development.
 const MANIFEST_HEADER_SETS = [
   { 'X-Request-Origin': 'https://www.dailymotion.com' },
   { Origin: 'https://www.dailymotion.com', Referer: 'https://www.dailymotion.com/' },
@@ -82,14 +84,22 @@ function parseCurlOutput(stdout) {
   const body = idx >= 0 ? stdout.slice(idx + (idx === crlf ? 4 : 2)) : stdout;
 
   let status = 0;
+  const headers = {};
   for (const line of headerText.split(/\r?\n/)) {
     const m = line.match(/^HTTP\/\S+\s+(\d{3})/i);
-    if (m) status = Number(m[1]);
+    if (m) {
+      status = Number(m[1]);
+      continue;
+    }
+    const sep = line.indexOf(':');
+    if (sep > 0) {
+      headers[line.slice(0, sep).trim().toLowerCase()] = line.slice(sep + 1).trim();
+    }
   }
-  return { status, body };
+  return { status, body, headers };
 }
 
-async function curlFetch(url, bin, headerSet) {
+async function curlFetch(url, bin, headers) {
   const args = [
     '-sS',
     '--max-time',
@@ -101,7 +111,7 @@ async function curlFetch(url, bin, headerSet) {
     '-H',
     'Accept: */*',
   ];
-  for (const [name, value] of Object.entries(headerSet)) {
+  for (const [name, value] of Object.entries(headers || {})) {
     args.push('-H', `${name}: ${value}`);
   }
   args.push('-D', '-', url);
@@ -112,17 +122,39 @@ async function curlFetch(url, bin, headerSet) {
   return parseCurlOutput(stdout);
 }
 
-async function fetchManifestText(url) {
+async function fetchViaCurl(url, headers) {
   const bins = await resolveCurlBinaries();
-  for (const bin of bins) {
-    for (const headerSet of MANIFEST_HEADER_SETS) {
+  if (!bins.length) return null;
+  let current = url;
+  for (let hop = 0; hop < 4; hop++) {
+    let parsed;
+    try {
+      parsed = await assertPublicUrl(current);
+    } catch {
+      return null;
+    }
+    let result = null;
+    for (const bin of bins) {
       try {
-        const { status, body } = await curlFetch(url, bin.path, headerSet);
-        if (status === 200 && body.includes('#EXTM3U')) return body;
+        result = await curlFetch(parsed.href, bin.path, headers);
+        if (result.status) break;
       } catch {
-        /* try the next combination */
+        /* try the next binary */
       }
     }
+    if (!result) return null;
+    if (result.status >= 300 && result.status < 400) {
+      const location = result.headers?.location;
+      if (!location) return null;
+      try {
+        current = new URL(location, parsed.href).href;
+      } catch {
+        return null;
+      }
+      continue;
+    }
+    if (result.status === 200) return result.body;
+    return null;
   }
   return null;
 }
@@ -137,7 +169,29 @@ function json(data, status = 200) {
   });
 }
 
-function extractVideoId(input) {
+// ---------- URL classification ----------
+
+const DAILYMOTION_HOST_RE = /(?:^|\.)dailymotion\.com$|(?:^|\.)dai\.ly$/i;
+const YOUTUBE_HOST_RE =
+  /(?:^|\.)(?:youtube\.com|youtu\.be|youtube-nocookie\.com|googlevideo\.com)$/i;
+
+function isYoutubeUrl(u) {
+  try {
+    return YOUTUBE_HOST_RE.test(new URL(u).hostname);
+  } catch {
+    return /youtube\.com|youtu\.be|youtube-nocookie\.com/i.test(String(u));
+  }
+}
+
+function isDailymotionUrl(u) {
+  try {
+    return DAILYMOTION_HOST_RE.test(new URL(u).hostname);
+  } catch {
+    return /dailymotion\.com|dai\.ly/i.test(String(u));
+  }
+}
+
+function extractDailymotionId(input) {
   if (typeof input !== 'string') return null;
   const s = input.trim();
   if (!s) return null;
@@ -156,6 +210,8 @@ function extractVideoId(input) {
   }
   return null;
 }
+
+// ---------- Playlist parsing ----------
 
 function parseAttrList(body) {
   const attrs = {};
@@ -204,6 +260,448 @@ function parseMasterPlaylist(text, baseUrl) {
   return variants;
 }
 
+function playlistDuration(text) {
+  let duration = 0;
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.startsWith('#EXTINF:')) continue;
+    const seconds = Number.parseFloat(line.slice(8));
+    if (Number.isFinite(seconds) && seconds > 0) duration += seconds;
+  }
+  return duration || null;
+}
+
+// ---------- Generic page extraction ----------
+
+const MEDIA_EXT_RE = /\.(m3u8|mp4|m4v|webm|mov|ogv|ogg|mkv)(?:$|[?#])/i;
+const HLS_RE = /\.m3u8(?:$|[?#])/i;
+
+function decodeText(html) {
+  return html
+    .replace(/\\u002[fF]/g, '/')
+    .replace(/\\u0026/g, '&')
+    .replace(/\\u003[dD]/g, '=')
+    .replace(/\\\//g, '/')
+    .replace(/&amp;/g, '&')
+    .replace(/&#0*38;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#0*34;/g, '"')
+    .replace(/&#0*39;|&apos;/g, "'")
+    .replace(/&#x2[fF];/g, '/')
+    .replace(/&#x26;/g, '&');
+}
+
+function decodeAttr(value) {
+  return decodeText(String(value || '')).trim();
+}
+
+function metaContent(html, names) {
+  for (const name of names) {
+    const re = new RegExp(
+      `<meta[^>]+(?:property|name|itemprop)\\s*=\\s*["']${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["'][^>]*>`,
+      'i'
+    );
+    const tag = html.match(re);
+    if (!tag) continue;
+    const content = tag[0].match(/content\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    const value = content?.[1] ?? content?.[2];
+    if (value) return decodeAttr(value);
+  }
+  return null;
+}
+
+function extractTitle(html) {
+  return (
+    metaContent(html, ['og:title', 'twitter:title']) ||
+    (() => {
+      const m = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+      return m ? decodeAttr(m[1].replace(/\s+/g, ' ')) : null;
+    })() ||
+    null
+  );
+}
+
+function extractFromPage(html, pageUrl) {
+  const decoded = decodeText(html);
+  const candidates = new Set();
+
+  const tryAdd = (raw) => {
+    if (!raw) return;
+    let value = decodeAttr(raw).replace(/^["']|["']$/g, '');
+    if (!value || value.length > 4000) return;
+    if (/^(?:data|javascript|blob|mailto):/i.test(value)) return;
+    let resolved;
+    try {
+      resolved = new URL(value, pageUrl).href;
+    } catch {
+      return;
+    }
+    if (!/^https?:/i.test(resolved)) return;
+    let parsed;
+    try {
+      parsed = new URL(resolved);
+    } catch {
+      return;
+    }
+    if (isYoutubeUrl(parsed.href)) return;
+    if (isDailymotionUrl(parsed.href)) return; // handled by the dedicated extractor
+    const full = parsed.pathname + parsed.search;
+    if (!MEDIA_EXT_RE.test(parsed.pathname) && !/\.m3u8/i.test(full)) return;
+    candidates.add(parsed.href);
+  };
+
+  // Absolute URLs anywhere in (decoded) HTML/JS.
+  const absRe = /https?:\/\/[^\s"'<>\\`]+/gi;
+  let m;
+  while ((m = absRe.exec(decoded))) {
+    const raw = m[0].replace(/[),.;]+$/, '');
+    tryAdd(raw);
+  }
+
+  // Quoted/relative URLs with media extensions.
+  const relRe =
+    /(?:"|'|=)([^"'\s<>]*?(?:\.m3u8|\.mp4|\.m4v|\.webm|\.mov|\.ogv)(?:\?[^"'\s<>]*)?)(?="|'|$)/gi;
+  while ((m = relRe.exec(decoded))) {
+    tryAdd(m[1]);
+  }
+
+  // Common player config fields that are not extension-based.
+  const cfgRe = /["'](?:file|src|url|hls|dash|video_url|videoUrl|contentUrl)["']\s*:\s*["']([^"']+)["']/gi;
+  while ((m = cfgRe.exec(decoded))) {
+    tryAdd(m[1]);
+  }
+
+  // Direct media elements and meta tags, even without extensions.
+  const attrRe =
+    /<(?:video|source|meta)[^>]+?(?:src|content)\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+  while ((m = attrRe.exec(html))) {
+    tryAdd(m[1] ?? m[2]);
+  }
+
+  return { candidates: [...candidates], decoded };
+}
+
+function extractIframes(html, pageUrl) {
+  const urls = [];
+  const seen = new Set();
+  const re = /<iframe[^>]+src\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+  let m;
+  while ((m = re.exec(decodeText(html)))) {
+    const raw = decodeAttr(m[1] ?? m[2]);
+    if (!raw) continue;
+    let url;
+    try {
+      url = new URL(raw, pageUrl);
+    } catch {
+      continue;
+    }
+    if (!/^https?:$/.test(url.protocol)) continue;
+    if (isYoutubeUrl(url.href) || isDailymotionUrl(url.href)) continue;
+    if (seen.has(url.href)) continue;
+    seen.add(url.href);
+    urls.push(url.href);
+    if (urls.length >= 3) break;
+  }
+  return urls;
+}
+
+function headerSetsFor(pageUrl) {
+  const sets = [];
+  try {
+    const origin = new URL(pageUrl).origin;
+    sets.push({ Referer: pageUrl, Origin: origin });
+    sets.push({ Referer: pageUrl });
+  } catch {
+    /* ignore */
+  }
+  sets.push({});
+  return sets;
+}
+
+async function fetchTextSafe(url, pageUrl) {
+  const headerSets = headerSetsFor(pageUrl);
+  for (const headers of headerSets) {
+    let current;
+    try {
+      current = await assertPublicUrl(url);
+    } catch {
+      return null;
+    }
+    for (let hop = 0; hop < 4; hop++) {
+      let res;
+      try {
+        res = await fetch(current.href, {
+          headers: { 'User-Agent': UA, Accept: '*/*', ...headers },
+          redirect: 'manual',
+          signal: AbortSignal.timeout(15_000),
+        });
+      } catch {
+        break;
+      }
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location');
+        try {
+          await res.body?.cancel();
+        } catch {
+          /* ignore */
+        }
+        if (!location) break;
+        let next;
+        try {
+          next = await assertPublicUrl(new URL(location, current.href).href);
+        } catch {
+          return null;
+        }
+        current = next;
+        continue;
+      }
+      if (res.ok) {
+        try {
+          return await res.text();
+        } catch {
+          break;
+        }
+      }
+      break;
+    }
+  }
+  // Curl fallback for hosts that reject Node's TLS fingerprint.
+  for (const headers of headerSets) {
+    const text = await fetchViaCurl(url, headers);
+    if (text) return text;
+  }
+  return null;
+}
+
+async function fetchHtmlSafe(url) {
+  let current = new URL(url);
+  for (let hop = 0; hop < 5; hop++) {
+    await assertPublicUrl(current.href);
+    let res;
+    try {
+      res = await fetch(current.href, {
+        headers: {
+          'User-Agent': UA,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch {
+      return null;
+    }
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      try {
+        await res.body?.cancel();
+      } catch {
+        /* ignore */
+      }
+      if (!location) return null;
+      const next = new URL(location, current);
+      await assertPublicUrl(next.href);
+      current = next;
+      continue;
+    }
+    if (!res.ok) return null;
+    const contentType = res.headers.get('content-type') || '';
+    // If the URL points straight at a media file, surface it as a candidate
+    // without downloading the whole file.
+    if (
+      (MEDIA_EXT_RE.test(current.pathname) && !/html|xml/i.test(contentType)) ||
+      /^(?:video|audio)\/|octet-stream/i.test(contentType)
+    ) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        /* ignore */
+      }
+      return { finalUrl: current.href, html: '', direct: true, contentType };
+    }
+    const text = await res.text();
+    return { finalUrl: current.href, html: text };
+  }
+  return null;
+}
+
+async function resolveGeneric(inputUrl) {
+  let startUrl;
+  try {
+    startUrl = await assertPublicUrl(inputUrl);
+  } catch {
+    return json(
+      { error: 'invalid_url', message: 'That does not look like a valid public video link.' },
+      400
+    );
+  }
+  if (startUrl.protocol !== 'https:' && startUrl.protocol !== 'http:') {
+    return json({ error: 'invalid_url', message: 'Only http(s) links are supported.' }, 400);
+  }
+
+  const page = await fetchHtmlSafe(startUrl.href);
+  if (!page) {
+    return json(
+      { error: 'upstream_unreachable', message: 'Could not load that page. Check the link and try again.' },
+      502
+    );
+  }
+
+  const candidates = [];
+  const seenCandidates = new Set();
+  const addCandidate = (u) => {
+    if (!u || seenCandidates.has(u)) return;
+    seenCandidates.add(u);
+    candidates.push(u);
+  };
+
+  if (page.direct) {
+    addCandidate(page.finalUrl);
+  } else {
+    const extracted = extractFromPage(page.html, page.finalUrl);
+    for (const c of extracted.candidates) addCandidate(c);
+
+    // If the page itself has no playable media, look inside embedded iframes
+    // (common for blogs/aggregators that embed a player page).
+    if (!candidates.length) {
+      const iframes = extractIframes(page.html, page.finalUrl);
+      for (const frameUrl of iframes) {
+        let framePage;
+        try {
+          framePage = await fetchHtmlSafe(frameUrl);
+        } catch {
+          continue;
+        }
+        if (!framePage?.html) continue;
+        const frameExtract = extractFromPage(framePage.html, framePage.finalUrl);
+        for (const c of frameExtract.candidates) addCandidate(c);
+        if (candidates.length) break;
+      }
+    }
+  }
+
+  if (!candidates.length) {
+    return json(
+      {
+        error: 'no_streams',
+        message:
+          'No downloadable video streams were found on that page. It may use a player format this site cannot extract, or require sign-in.',
+      },
+      422
+    );
+  }
+
+  const referer = page.finalUrl || startUrl.href;
+  const variants = [];
+  const seenVariantUrls = new Set();
+  const addVariant = (v) => {
+    if (!v?.url || seenVariantUrls.has(v.url)) return;
+    seenVariantUrls.add(v.url);
+    v.referer = referer;
+    variants.push(v);
+  };
+
+  for (const candidate of candidates) {
+    let parsed;
+    try {
+      parsed = await assertPublicUrl(candidate);
+    } catch {
+      continue;
+    }
+    const isHls = HLS_RE.test(parsed.pathname + parsed.search) || /m3u8/i.test(parsed.pathname);
+    const extMatch = parsed.pathname.match(/\.(mp4|m4v|webm|mov|ogv|ogg|mkv)$/i);
+
+    if (isHls) {
+      const text = await fetchTextSafe(parsed.href, referer);
+      if (!text || !text.includes('#EXTM3U')) continue;
+      const masterVariants = parseMasterPlaylist(text, parsed.href);
+      if (masterVariants.length) {
+        for (const v of masterVariants) addVariant(v);
+      } else if (text.includes('#EXTINF')) {
+        addVariant({
+          url: parsed.href,
+          kind: 'hls',
+          duration: playlistDuration(text) || undefined,
+        });
+      }
+    } else if (extMatch) {
+      const ext = extMatch[1].toLowerCase();
+      addVariant({
+        url: parsed.href,
+        kind: 'file',
+        ext,
+        height: guessHeight(parsed.href),
+      });
+    }
+  }
+
+  if (!variants.length) {
+    return json(
+      { error: 'no_streams', message: 'No downloadable streams were found for that video.' },
+      422
+    );
+  }
+
+  variants.sort(
+    (a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0)
+  );
+
+  const html = page.html || '';
+  const title = extractTitle(html) || guessTitleFromUrl(startUrl.href);
+  const thumbnail = metaContent(html, [
+    'og:image',
+    'twitter:image',
+    'thumbnailUrl',
+    'image',
+  ]);
+  let resolvedThumb = null;
+  if (thumbnail) {
+    try {
+      resolvedThumb = new URL(thumbnail, referer).href;
+    } catch {
+      resolvedThumb = null;
+    }
+  }
+  const durationRaw =
+    metaContent(html, ['og:video:duration', 'video:duration', 'duration']) ||
+    html.match(/"duration"\s*:\s*"?(\d+(?:\.\d+)?)"?/i)?.[1] ||
+    null;
+  const duration = Number.parseFloat(durationRaw);
+  const author = metaContent(html, ['author', 'og:site_name', 'twitter:site']);
+
+  return json({
+    id: null,
+    title,
+    author: author || null,
+    duration: Number.isFinite(duration) && duration > 0 ? duration : null,
+    thumbnail: resolvedThumb,
+    url: startUrl.href,
+    referer,
+    variants,
+  });
+}
+
+function guessHeight(url) {
+  const match = String(url).match(/(?:^|[^0-9])(2160|1440|1080|720|480|360|240)p?(?:[^0-9]|$)/i);
+  if (!match) return undefined;
+  const n = Number.parseInt(match[1], 10);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function guessTitleFromUrl(url) {
+  try {
+    const u = new URL(url);
+    const last = u.pathname.split('/').filter(Boolean).pop() || u.hostname;
+    return decodeURIComponent(last)
+      .replace(/\.[a-z0-9]{2,5}$/i, '')
+      .replace(/[-_]+/g, ' ')
+      .trim() || u.hostname;
+  } catch {
+    return 'Video';
+  }
+}
+
+// ---------- Dailymotion ----------
+
 function pickThumbnail(meta, id) {
   const thumbs = meta.thumbnails || {};
   const sizes = Object.keys(thumbs)
@@ -217,24 +715,7 @@ function pickThumbnail(meta, id) {
   return `https://www.dailymotion.com/thumbnail/video/${encodeURIComponent(id)}`;
 }
 
-export default async function handler(req) {
-  if (req.method !== 'GET') {
-    return json({ error: 'method_not_allowed', message: 'Method not allowed.' }, 405);
-  }
-
-  const { searchParams } = new URL(req.url);
-  const id = extractVideoId(searchParams.get('url') || '');
-  if (!id) {
-    return json(
-      {
-        error: 'invalid_url',
-        message:
-          'That does not look like a Dailymotion video link. Example: https://www.dailymotion.com/video/x8s5c1k',
-      },
-      400
-    );
-  }
-
+async function resolveDailymotion(id) {
   let metaRes;
   try {
     metaRes = await fetch(
@@ -313,7 +794,25 @@ export default async function handler(req) {
   const addVariant = (v) => {
     if (!v?.url || seenVariantUrls.has(v.url)) return;
     seenVariantUrls.add(v.url);
+    v.referer = 'https://www.dailymotion.com/';
     variants.push(v);
+  };
+
+  const fetchManifest = async (url) => {
+    // Dailymotion's manifest host only accepts the specific header sets.
+    const bins = await resolveCurlBinaries();
+    for (const bin of bins) {
+      for (const headerSet of MANIFEST_HEADER_SETS) {
+        try {
+          const { status, body } = await curlFetch(url, bin.path, headerSet);
+          if (status === 200 && body.includes('#EXTM3U')) return body;
+        } catch {
+          /* try the next combination */
+        }
+      }
+    }
+    const text = await fetchTextSafe(url, 'https://www.dailymotion.com/');
+    return text && text.includes('#EXTM3U') ? text : null;
   };
 
   for (const entry of entries) {
@@ -323,13 +822,12 @@ export default async function handler(req) {
 
     if (isHls) {
       try {
-        const masterText = await fetchManifestText(entry.url);
+        const masterText = await fetchManifest(entry.url);
         if (!masterText) continue;
         const parsed = parseMasterPlaylist(masterText, entry.url);
         if (parsed.length) {
           for (const v of parsed) addVariant(v);
         } else if (masterText.includes('#EXTINF')) {
-          // Already a media playlist rather than a master playlist.
           addVariant({ url: entry.url, kind: 'hls' });
         }
       } catch {
@@ -338,7 +836,8 @@ export default async function handler(req) {
     } else if (isMp4) {
       addVariant({
         url: entry.url,
-        kind: 'mp4',
+        kind: 'file',
+        ext: 'mp4',
         height: Number.parseInt(entry.height, 10) || undefined,
       });
     }
@@ -351,7 +850,6 @@ export default async function handler(req) {
     );
   }
 
-  // Highest quality first.
   variants.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0));
 
   return json({
@@ -361,6 +859,55 @@ export default async function handler(req) {
     duration: meta.duration || null,
     thumbnail: pickThumbnail(meta, id),
     url: meta.url || `https://www.dailymotion.com/video/${id}`,
+    referer: 'https://www.dailymotion.com/',
     variants,
   });
+}
+
+// ---------- Handler ----------
+
+export default async function handler(req) {
+  if (req.method !== 'GET') {
+    return json({ error: 'method_not_allowed', message: 'Method not allowed.' }, 405);
+  }
+
+  const { searchParams } = new URL(req.url);
+  const rawInput = (searchParams.get('url') || '').trim();
+  if (!rawInput) {
+    return json({ error: 'invalid_url', message: 'Paste a video link first.' }, 400);
+  }
+
+  if (isYoutubeUrl(rawInput)) {
+    return json(
+      { error: 'unsupported', message: 'YouTube links are not supported.' },
+      422
+    );
+  }
+
+  const dmId = isDailymotionUrl(rawInput) || /^x[A-Za-z0-9]{4,}$/i.test(rawInput)
+    ? extractDailymotionId(rawInput)
+    : null;
+  if (dmId) {
+    return resolveDailymotion(dmId);
+  }
+
+  // Try treating the input as a URL.
+  let inputForGeneric = rawInput;
+  if (!/^https?:\/\//i.test(inputForGeneric)) {
+    // Maybe the user pasted a bare URL without a scheme.
+    if (/^[\w.-]+\.[a-z]{2,}(?:[/?#]|$)/i.test(inputForGeneric)) {
+      inputForGeneric = `https://${inputForGeneric}`;
+    } else {
+      return json(
+        {
+          error: 'invalid_url',
+          message:
+            'That does not look like a video link. Paste a link to a video page (e.g. a Dailymotion, Vimeo, or news site video page).',
+        },
+        400
+      );
+    }
+  }
+
+  return resolveGeneric(inputForGeneric);
 }

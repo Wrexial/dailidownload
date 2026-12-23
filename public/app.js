@@ -1,6 +1,7 @@
 // DailiDownload frontend
 // Resolves a Dailymotion video, downloads HLS segments through the same-origin
-// proxy, and remuxes MPEG-TS -> MP4 in the browser with ffmpeg.wasm.
+// proxy, and streams them into a fragmented MP4 with mux.js. Segments are
+// processed in order one at a time, so large videos are never held in memory.
 
 const $ = (selector) => document.querySelector(selector);
 
@@ -33,16 +34,21 @@ const state = {
   variantIndex: 0,
   busy: false,
   abort: null,
-  phase: null, // 'download' | 'convert' | null
-  ffmpeg: null,
-  ffmpegPromise: null,
+  phase: null, // 'download' | null
   lastDownloadUrl: null,
 };
 
+// Above this estimated size we ask for a save location and stream straight to
+// disk (when the File System Access API is available) instead of buffering in
+// browser memory.
+const LARGE_FILE_BYTES = 256 * 1024 * 1024;
+let muxJsPromise = null;
+
 // ---------- Helpers ----------
 
-function proxyUrl(url) {
-  return `/api/proxy?u=${encodeURIComponent(url)}`;
+function proxyUrl(url, ref) {
+  const refParam = ref ? `&ref=${encodeURIComponent(ref)}` : '';
+  return `/api/proxy?u=${encodeURIComponent(url)}${refParam}`;
 }
 
 function abortError() {
@@ -75,6 +81,21 @@ function formatBytes(bytes) {
   return `${value >= 100 || i === 0 ? Math.round(value) : value.toFixed(1)} ${units[i]}`;
 }
 
+function estimateVariantBytes(video, variant) {
+  const duration = Number(video?.duration);
+  if (!Number.isFinite(duration) || duration <= 0) return null;
+  if (!variant?.bandwidth) return null;
+  return (variant.bandwidth / 8) * duration;
+}
+
+function mimeForFilename(filename) {
+  if (filename.endsWith('.ts')) return 'video/mp2t';
+  if (filename.endsWith('.webm')) return 'video/webm';
+  if (filename.endsWith('.mov')) return 'video/quicktime';
+  if (filename.endsWith('.mkv')) return 'video/x-matroska';
+  return 'video/mp4';
+}
+
 function safeFilename(title) {
   const cleaned = String(title || '')
     .normalize('NFKC')
@@ -82,7 +103,7 @@ function safeFilename(title) {
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 120);
-  return cleaned || 'dailymotion-video';
+  return cleaned || 'video';
 }
 
 function showError(message) {
@@ -139,7 +160,7 @@ function setBusy(busy) {
   els.qualities.querySelectorAll('button').forEach((btn) => {
     btn.disabled = busy;
   });
-  els.cancelBtn.hidden = !busy || state.phase === 'convert';
+  els.cancelBtn.hidden = !busy;
 }
 
 // ---------- Resolve ----------
@@ -167,8 +188,11 @@ async function apiResolve(input) {
 }
 
 function variantChipParts(variant, index) {
-  if (variant.kind === 'mp4' && !variant.height) {
-    return { main: 'MP4', sub: '' };
+  if (variant.kind === 'file' && !variant.height) {
+    const label = (variant.ext || 'mp4').toUpperCase();
+    const subParts = [];
+    if (variant.bandwidth) subParts.push(`${(variant.bandwidth / 1_000_000).toFixed(1)} Mbps`);
+    return { main: label, sub: subParts.join(' · ') };
   }
   const main = variant.height ? `${variant.height}p` : variant.name ? `${variant.name}p` : `Source ${index + 1}`;
   const subParts = [];
@@ -185,7 +209,11 @@ function selectVariant(index) {
   });
   const variant = state.video?.variants[index];
   if (variant) {
-    els.downloadLabel.textContent = variant.height ? `Download ${variant.height}p MP4` : 'Download MP4';
+    const ext = variant.kind === 'file' ? variant.ext || 'mp4' : 'mp4';
+    const suffix = ext === 'mp4' ? 'MP4' : ext.toUpperCase();
+    els.downloadLabel.textContent = variant.height
+      ? `Download ${variant.height}p ${suffix}`
+      : `Download ${suffix}`;
   }
 }
 
@@ -197,14 +225,21 @@ function renderVideo(video) {
   resetProgress();
   els.result.hidden = false;
 
-  els.thumb.src = proxyUrl(video.thumbnail);
-  els.thumb.alt = video.title ? `Thumbnail for ${video.title}` : 'Video thumbnail';
+  if (video.thumbnail) {
+    els.thumb.src = proxyUrl(video.thumbnail, video.referer);
+    els.thumb.hidden = false;
+    els.thumb.alt = video.title ? `Thumbnail for ${video.title}` : 'Video thumbnail';
+  } else {
+    els.thumb.removeAttribute('src');
+    els.thumb.hidden = true;
+    els.thumb.alt = '';
+  }
 
   const duration = formatDuration(video.duration);
   els.durationBadge.hidden = !duration;
   els.durationBadge.textContent = duration;
 
-  els.title.textContent = video.title || 'Dailymotion video';
+  els.title.textContent = video.title || 'Video';
 
   const metaParts = [];
   if (video.author) metaParts.push(video.author);
@@ -252,6 +287,25 @@ function renderVideo(video) {
 
 // ---------- Networking ----------
 
+function httpError(res) {
+  let message = `Request failed (${res.status}).`;
+  let retryable = false;
+  if (res.status === 403 || res.status === 401) {
+    message = 'The video host rejected the request — the stream link may have expired. Try resolving the video again.';
+  } else if (res.status === 404) {
+    message = 'A piece of this video could not be found on the video host.';
+  } else if (res.status === 429 || res.status >= 500) {
+    message = `The video host is busy (${res.status}). Retrying…`;
+    retryable = true;
+  } else {
+    retryable = res.status >= 500;
+  }
+  const err = new Error(message);
+  err.status = res.status;
+  err.retryable = retryable;
+  return err;
+}
+
 async function fetchBytes(url, signal, retries = 3) {
   let lastError = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
@@ -259,23 +313,7 @@ async function fetchBytes(url, signal, retries = 3) {
     try {
       const res = await fetch(url, { signal });
       if (res.ok) return new Uint8Array(await res.arrayBuffer());
-
-      let message = `Request failed (${res.status}).`;
-      let retryable = false;
-      if (res.status === 403 || res.status === 401) {
-        message = 'Dailymotion rejected the request — the stream link may have expired. Try resolving the video again.';
-      } else if (res.status === 404) {
-        message = 'A piece of this video could not be found on Dailymotion’s CDN.';
-      } else if (res.status === 429 || res.status >= 500) {
-        message = `Dailymotion’s CDN is busy (${res.status}). Retrying…`;
-        retryable = true;
-      } else {
-        retryable = res.status >= 500;
-      }
-      const err = new Error(message);
-      err.status = res.status;
-      err.retryable = retryable;
-      throw err;
+      throw httpError(res);
     } catch (err) {
       if (err?.name === 'AbortError' || signal.aborted) throw abortError();
       lastError = err;
@@ -288,6 +326,85 @@ async function fetchBytes(url, signal, retries = 3) {
     }
   }
   throw lastError || new Error('Request failed.');
+}
+
+async function streamUrlToSink(url, sink, signal, onProgress) {
+  let res = null;
+  let lastError = null;
+  for (let attempt = 0; attempt <= 3; attempt++) {
+    if (signal.aborted) throw abortError();
+    try {
+      res = await fetch(url, { signal });
+      if (res.ok) break;
+      const err = httpError(res);
+      try {
+        await res.body?.cancel();
+      } catch {
+        /* ignore */
+      }
+      res = null;
+      throw err;
+    } catch (err) {
+      if (err?.name === 'AbortError' || signal.aborted) throw abortError();
+      lastError = err;
+      const retryable = err?.retryable !== false;
+      if (attempt < 3 && retryable) {
+        await sleep(350 * (attempt + 1));
+        continue;
+      }
+      throw err;
+    }
+  }
+  if (!res) throw lastError || new Error('Request failed.');
+
+  const contentLength = Number(res.headers.get('content-length')) || 0;
+  let received = 0;
+
+  if (!res.body) {
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    await sink.write(bytes);
+    received = bytes.byteLength;
+    onProgress?.('Downloading video…', 94, formatBytes(received));
+    return received;
+  }
+
+  const reader = res.body.getReader();
+  try {
+    for (;;) {
+      if (signal.aborted) {
+        try {
+          await reader.cancel();
+        } catch {
+          /* ignore */
+        }
+        throw abortError();
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value?.byteLength) continue;
+      await sink.write(value);
+      received += value.byteLength;
+      const pct = contentLength
+        ? 2 + Math.min(1, received / contentLength) * 92
+        : 50;
+      onProgress?.('Downloading video…', pct, formatBytes(received));
+    }
+  } catch (err) {
+    try {
+      await reader.cancel();
+    } catch {
+      /* ignore */
+    }
+    if (err?.name === 'AbortError' || signal.aborted) throw abortError();
+    throw err;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      /* ignore */
+    }
+  }
+  return received;
 }
 
 function parseMediaPlaylist(text, baseUrl) {
@@ -310,28 +427,48 @@ function parseMediaPlaylist(text, baseUrl) {
 
   let encrypted = false;
   let isVod = false;
+  let duration = 0;
+  let initSegment = null;
   const segments = [];
 
   for (const line of lines) {
-    if (line.startsWith('#EXT-X-KEY')) {
+    if (line.startsWith('#EXT-X-KEY') || line.startsWith('#EXT-X-SESSION-KEY')) {
       if (!/METHOD=NONE/i.test(line)) encrypted = true;
     } else if (line.startsWith('#EXT-X-ENDLIST')) {
       isVod = true;
+    } else if (line.startsWith('#EXTINF:')) {
+      const seconds = Number.parseFloat(line.slice(8));
+      if (Number.isFinite(seconds) && seconds > 0) duration += seconds;
     } else if (line.startsWith('#EXT-X-MAP')) {
       const match = line.match(/URI="([^"]+)"/);
-      if (match) segments.push(new URL(match[1], baseUrl).href);
+      if (match) {
+        try {
+          initSegment = new URL(match[1], baseUrl).href;
+        } catch {
+          /* ignore */
+        }
+      }
     } else if (!line.startsWith('#')) {
-      segments.push(new URL(line, baseUrl).href);
+      try {
+        segments.push(new URL(line, baseUrl).href);
+      } catch {
+        /* ignore */
+      }
     }
   }
 
-  return { encrypted, isVod, segments };
+  // fMP4 HLS (init segment + .m4s/.mp4 fragments) can be concatenated as-is
+  // into a playable fragmented MP4, without needing a TS transmuxer.
+  const isFmp4 =
+    Boolean(initSegment) && !segments.some((url) => /\.ts(?:$|[?#])/i.test(url));
+
+  return { encrypted, isVod, segments, duration, initSegment, isFmp4 };
 }
 
-async function loadPlaylist(url, signal) {
+async function loadPlaylist(url, signal, ref) {
   let current = url;
   for (let hop = 0; hop < 3; hop++) {
-    const bytes = await fetchBytes(proxyUrl(current), signal);
+    const bytes = await fetchBytes(proxyUrl(current, ref), signal);
     const text = new TextDecoder().decode(bytes);
     const parsed = parseMediaPlaylist(text, current);
     if (parsed.masterUrl) {
@@ -343,159 +480,301 @@ async function loadPlaylist(url, signal) {
   throw new Error('Could not load the video playlist.');
 }
 
-async function downloadSegments(urls, parentSignal, onProgress) {
+// Downloads segments with a bounded number of parallel requests, but yields
+// them strictly in playlist order so they can be streamed to the output without
+// ever holding the whole video in memory.
+async function* downloadSegmentsOrdered(urls, parentSignal, onProgress, ref) {
   const total = urls.length;
-  const chunks = new Array(total);
-  let nextIndex = 0;
-  let done = 0;
-  let bytes = 0;
-  let failure = null;
-
+  const concurrency = Math.min(6, total);
+  const tasks = new Map();
   const local = new AbortController();
   const onParentAbort = () => local.abort();
   parentSignal.addEventListener('abort', onParentAbort, { once: true });
 
-  const concurrency = Math.min(6, total);
+  let failure = null;
+  let nextStart = 0;
+  let nextYield = 0;
+  let done = 0;
+  let bytes = 0;
 
-  const worker = async () => {
-    while (!failure) {
-      if (local.signal.aborted) throw abortError();
-      const index = nextIndex++;
-      if (index >= total) return;
-      try {
-        const data = await fetchBytes(proxyUrl(urls[index]), local.signal, 3);
-        chunks[index] = data;
-        done++;
-        bytes += data.byteLength;
-        onProgress({ done, total, bytes });
-      } catch (err) {
-        if (!failure) {
-          failure = err;
-          local.abort();
-        }
-        throw err;
+  const launch = (index) => {
+    const task = fetchBytes(proxyUrl(urls[index], ref), local.signal, 3).then(
+      (data) => ({ ok: true, data }),
+      (error) => ({ ok: false, error })
+    );
+    tasks.set(index, task);
+    task.then((result) => {
+      if (!result.ok && !failure) {
+        failure = result.error;
+        local.abort();
       }
-    }
+    });
   };
 
   try {
-    const workers = [];
-    for (let i = 0; i < concurrency; i++) workers.push(worker());
-    const results = await Promise.allSettled(workers);
-    const rejected = results.find((r) => r.status === 'rejected');
-    if (failure) throw failure;
-    if (rejected) throw rejected.reason;
-    return chunks;
+    while (nextStart < total && nextStart < concurrency) launch(nextStart++);
+
+    while (nextYield < total) {
+      if (parentSignal.aborted) throw abortError();
+      if (failure) throw failure;
+
+      const index = nextYield;
+      const task = tasks.get(index);
+      const result = await task;
+      tasks.delete(index);
+
+      if (parentSignal.aborted) throw abortError();
+      if (failure) throw failure;
+      if (!result.ok) throw result.error;
+
+      if (nextStart < total) launch(nextStart++);
+
+      nextYield++;
+      done++;
+      bytes += result.data.byteLength;
+      onProgress({ done, total, bytes });
+      yield result.data;
+    }
   } finally {
     parentSignal.removeEventListener('abort', onParentAbort);
+    if (!local.signal.aborted) local.abort();
+    tasks.clear();
   }
 }
 
-function concatChunks(chunks) {
-  let total = 0;
-  for (const chunk of chunks) total += chunk.byteLength;
-  if (total > 1_500_000_000) {
-    throw new Error('This video is too large to assemble in the browser (> 1.5 GB).');
-  }
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (let i = 0; i < chunks.length; i++) {
-    out.set(chunks[i], offset);
-    offset += chunks[i].byteLength;
-    chunks[i] = null;
-  }
-  return out;
-}
+// ---------- Streaming MP4 muxing (mux.js) ----------
 
-// ---------- ffmpeg.wasm remux ----------
-
-function getFFmpeg() {
-  if (state.ffmpeg) return Promise.resolve(state.ffmpeg);
-  if (!state.ffmpegPromise) {
-    state.ffmpegPromise = (async () => {
-      const { FFmpeg } = await import('./vendor/ffmpeg/index.js');
-      const ffmpeg = new FFmpeg();
-      ffmpeg.on('log', ({ message }) => {
-        if (message) console.debug('[ffmpeg]', message);
-      });
-
-      const coreURL = new URL('./vendor/ffmpeg-core/ffmpeg-core.js', import.meta.url).href;
-      const wasmURL = new URL('./vendor/ffmpeg-core/ffmpeg-core.wasm', import.meta.url).href;
-      await ffmpeg.load({ coreURL, wasmURL });
-
-      state.ffmpeg = ffmpeg;
-      return ffmpeg;
-    })().catch((err) => {
-      state.ffmpegPromise = null;
+function loadMuxJs() {
+  if (window.muxjs?.mp4?.Transmuxer) return Promise.resolve(window.muxjs);
+  if (!muxJsPromise) {
+    muxJsPromise = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = '/vendor/mux.min.js';
+      script.async = true;
+      script.onload = () => {
+        if (window.muxjs?.mp4?.Transmuxer) resolve(window.muxjs);
+        else reject(new Error('Could not initialize the MP4 muxer.'));
+      };
+      script.onerror = () => reject(new Error('Could not load the MP4 muxer.'));
+      document.head.appendChild(script);
+    }).catch((err) => {
+      muxJsPromise = null;
       throw err;
     });
   }
-  return state.ffmpegPromise;
+  return muxJsPromise;
 }
 
-async function remuxToMp4(tsData, onStatus) {
-  onStatus(state.ffmpeg ? 'Converting to MP4…' : 'Loading MP4 converter (one-time, ~31 MB)…');
-  const ffmpeg = await getFFmpeg();
-  onStatus('Converting to MP4…');
+// mux.js emits an MSE-style init segment whose mvhd/tkhd/mdhd durations are
+// 0xFFFFFFFF ("unknown"). Standalone players and browsers need a real duration
+// to report/seek correctly, so patch in the playlist's total duration.
+function patchInitSegmentDuration(initSegment, durationSeconds) {
+  if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) return initSegment;
+  const bytes = new Uint8Array(initSegment);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const typeAt = (offset) =>
+    String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
+  const nodes = [];
 
-  const input = 'input.ts';
-  const output = 'output.mp4';
-  const cleanup = async () => {
-    for (const file of [input, output]) {
-      try {
-        await ffmpeg.deleteFile(file);
-      } catch {
-        /* not there */
+  const walk = (start, end) => {
+    let offset = start;
+    while (offset + 8 <= end) {
+      let size = view.getUint32(offset);
+      const type = typeAt(offset + 4);
+      let header = 8;
+      if (size === 1 && offset + 16 <= end) {
+        const big = view.getBigUint64(offset + 8);
+        if (big > BigInt(Number.MAX_SAFE_INTEGER)) break;
+        size = Number(big);
+        header = 16;
+      } else if (size === 0) {
+        size = end - offset;
       }
+      if (size < header || offset + size > end) break;
+      const payload = offset + header;
+      if (type === 'moov' || type === 'trak' || type === 'mdia') {
+        walk(payload, offset + size);
+      } else if (type === 'mvhd' || type === 'tkhd' || type === 'mdhd') {
+        nodes.push({ type, payload });
+      }
+      offset += size;
     }
   };
+  walk(0, bytes.byteLength);
 
-  await cleanup();
-  await ffmpeg.writeFile(input, tsData);
+  const mvhd = nodes.find((node) => node.type === 'mvhd');
+  const movieTimescale = mvhd
+    ? view.getUint32(mvhd.payload + (bytes[mvhd.payload] === 1 ? 20 : 12))
+    : 90000;
+  const writeDuration = (node, timescale) => {
+    if (bytes[node.payload] !== 0) return; // mux.js always writes version 0 boxes
+    const ticks = Math.min(0xffffffff, Math.max(0, Math.round(durationSeconds * timescale)));
+    const durationOffset = node.type === 'tkhd' ? 20 : 16;
+    view.setUint32(node.payload + durationOffset, ticks);
+  };
 
-  try {
-    let out = null;
-
-    try {
-      await ffmpeg.exec([
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        '-i',
-        input,
-        '-c',
-        'copy',
-        '-bsf:a',
-        'aac_adtstoasc',
-        '-movflags',
-        '+faststart',
-        output,
-      ]);
-      try {
-        out = await ffmpeg.readFile(output);
-      } catch {
-        out = null;
-      }
-    } catch (err) {
-      console.warn('ffmpeg remux attempt failed', err);
+  for (const node of nodes) {
+    if (node.type === 'mvhd' || node.type === 'tkhd') {
+      writeDuration(node, movieTimescale);
+    } else if (node.type === 'mdhd') {
+      const timescale = view.getUint32(node.payload + (bytes[node.payload] === 1 ? 20 : 12));
+      writeDuration(node, timescale);
     }
-
-    if (!out || !out.byteLength) {
-      // Fall back to the most permissive remux.
-      try {
-        await ffmpeg.deleteFile(output);
-      } catch {
-        /* not there */
-      }
-      await ffmpeg.exec(['-hide_banner', '-loglevel', 'error', '-i', input, '-c', 'copy', output]);
-      out = await ffmpeg.readFile(output);
-    }
-
-    if (!out || !out.byteLength) throw new Error('MP4 conversion produced an empty file.');
-    return out;
-  } finally {
-    await cleanup();
   }
+  return bytes;
+}
+
+async function streamHlsToMp4(playlist, signal, sink, onProgress, ref) {
+  const muxjs = await loadMuxJs();
+  const transmuxer = new muxjs.mp4.Transmuxer({
+    keepOriginalTimestamps: false,
+    remux: true,
+  });
+
+  let pending = [];
+  let initWritten = false;
+
+  transmuxer.on('data', (segment) => {
+    if (!initWritten && segment.initSegment?.byteLength) {
+      pending.push(patchInitSegmentDuration(segment.initSegment, playlist.duration));
+      initWritten = true;
+    }
+    if (segment.data?.byteLength) pending.push(segment.data);
+  });
+
+  let totalBytes = 0;
+
+  for await (const data of downloadSegmentsOrdered(playlist.segments, signal, onProgress, ref)) {
+    pending = [];
+    transmuxer.push(data);
+    transmuxer.flush();
+
+    const chunks = pending;
+    pending = [];
+    for (const chunk of chunks) {
+      await sink.write(chunk);
+      totalBytes += chunk.byteLength;
+    }
+    if (signal.aborted) throw abortError();
+  }
+
+  if (totalBytes === 0) throw new Error('MP4 conversion produced an empty file.');
+  return totalBytes;
+}
+
+async function streamHlsToTs(playlist, signal, sink, onProgress, ref) {
+  let totalBytes = 0;
+  for await (const data of downloadSegmentsOrdered(playlist.segments, signal, onProgress, ref)) {
+    await sink.write(data);
+    totalBytes += data.byteLength;
+  }
+  if (totalBytes === 0) throw new Error('No video data was downloaded.');
+  return totalBytes;
+}
+
+async function streamFmp4ToSink(playlist, signal, sink, onProgress, ref) {
+  let totalBytes = 0;
+  if (playlist.initSegment) {
+    const initBytes = await fetchBytes(proxyUrl(playlist.initSegment, ref), signal);
+    await sink.write(initBytes);
+    totalBytes += initBytes.byteLength;
+  }
+  for await (const data of downloadSegmentsOrdered(playlist.segments, signal, onProgress, ref)) {
+    await sink.write(data);
+    totalBytes += data.byteLength;
+  }
+  if (totalBytes === 0) throw new Error('No video data was downloaded.');
+  return totalBytes;
+}
+
+// ---------- Output sinks ----------
+
+function supportsStreamingSave() {
+  return typeof window.showSaveFilePicker === 'function';
+}
+
+function createBlobSink(filename, mimeType) {
+  const parts = [];
+  let aborted = false;
+  let closed = false;
+  return {
+    kind: 'blob',
+    filename,
+    async write(chunk) {
+      if (aborted) throw abortError();
+      const part = chunk instanceof Blob ? chunk : new Blob([chunk]);
+      if (part.size) parts.push(part);
+    },
+    async close() {
+      if (closed) return { filename, size: 0, direct: false };
+      closed = true;
+      const blob = new Blob(parts, { type: mimeType });
+      parts.length = 0;
+      saveBlob(blob, filename);
+      return { filename, size: blob.size, blob, direct: false };
+    },
+    async abort() {
+      aborted = true;
+      closed = true;
+      parts.length = 0;
+    },
+  };
+}
+
+async function createFileSink(filename, { preferStreaming = false } = {}) {
+  const mimeType = mimeForFilename(filename);
+
+  if (preferStreaming && supportsStreamingSave()) {
+    try {
+      const ext = filename.slice(filename.lastIndexOf('.'));
+      const handle = await window.showSaveFilePicker({
+        suggestedName: filename,
+        types: [
+          {
+            description: ext === '.ts' ? 'MPEG-TS video' : `${ext.slice(1).toUpperCase()} video`,
+            accept: { [mimeType]: [ext] },
+          },
+        ],
+      });
+      const writable = await handle.createWritable();
+      const outName = handle.name || filename;
+      let bytesWritten = 0;
+      let aborted = false;
+      let closed = false;
+
+      return {
+        kind: 'stream',
+        filename: outName,
+        async write(chunk) {
+          if (aborted) throw abortError();
+          await writable.write(chunk);
+          bytesWritten += chunk?.byteLength ?? chunk?.size ?? 0;
+        },
+        async close() {
+          if (!closed) {
+            closed = true;
+            await writable.close();
+          }
+          return { filename: outName, size: bytesWritten, direct: true };
+        },
+        async abort() {
+          if (aborted || closed) return;
+          aborted = true;
+          closed = true;
+          try {
+            await writable.abort();
+          } catch {
+            /* ignore */
+          }
+        },
+      };
+    } catch (err) {
+      if (err?.name === 'AbortError') throw abortError();
+      // Picker blocked or not allowed here: fall back to a blob download.
+    }
+  }
+
+  return createBlobSink(filename, mimeType);
 }
 
 // ---------- Download flow ----------
@@ -508,7 +787,8 @@ function saveBlob(blob, filename) {
   // Persistent manual link in case the browser blocks the automatic download.
   els.saveLink.href = url;
   els.saveLink.download = filename;
-  els.saveLink.textContent = `Save ${filename.endsWith('.mp4') ? 'MP4' : 'file'}`;
+  const extMatch = filename.match(/\.([a-z0-9]{2,5})$/i);
+  els.saveLink.textContent = `Save ${extMatch ? extMatch[1].toUpperCase() : 'file'}`;
   els.saveLink.hidden = false;
 
   const a = document.createElement('a');
@@ -533,23 +813,33 @@ async function startDownload() {
   setBusy(true);
   setProgress('Preparing…', 0);
 
+  let sink = null;
+  let sinkClosed = false;
+
   try {
-    let data = null;
-    let extension = 'mp4';
+    const baseName = safeFilename(state.video.title);
+    const ref = state.video.referer || null;
+    const isDirectFile = variant.kind === 'file' || variant.kind === 'mp4';
+    const ext = isDirectFile ? variant.ext || 'mp4' : 'mp4';
+    let filename = `${baseName}.${ext}`;
     let fallbackNote = '';
 
-    if (variant.kind === 'mp4') {
-      setProgress('Downloading video…', 2);
-      const bytes = await fetchBytes(proxyUrl(variant.url), signal, 3);
-      data = bytes;
-      setProgress('Finishing…', 95, `${formatBytes(bytes.byteLength)}`);
+    const estimated = estimateVariantBytes(state.video, variant);
+    const preferStreaming =
+      supportsStreamingSave() && (estimated == null || estimated > LARGE_FILE_BYTES);
+    sink = await createFileSink(filename, { preferStreaming });
+
+    if (isDirectFile) {
+      setProgress('Downloading video…', 2, '0 B');
+      await streamUrlToSink(proxyUrl(variant.url, ref), sink, signal, (status, pct, detail) => {
+        setProgress(status, pct, detail);
+      });
     } else {
-      state.phase = 'download';
       setProgress('Loading playlist…', 1);
-      const playlist = await loadPlaylist(variant.url, signal);
+      const playlist = await loadPlaylist(variant.url, signal, ref);
 
       if (playlist.encrypted) {
-        throw new Error('This video stream is encrypted and cannot be downloaded.');
+        throw new Error('This video stream is encrypted (DRM) and cannot be downloaded.');
       }
       if (!playlist.segments.length) {
         throw new Error('No video segments were found for this quality.');
@@ -558,54 +848,63 @@ async function startDownload() {
         throw new Error('Live streams are not supported.');
       }
 
-      const totalSegments = playlist.segments.length;
-      setProgress(`Downloading 0 / ${totalSegments} parts…`, 2, '0 B');
-
-      const chunks = await downloadSegments(playlist.segments, signal, ({ done, total, bytes }) => {
-        const pct = 2 + (done / total) * 76;
+      const total = playlist.segments.length;
+      setProgress(`Downloading 0 / ${total} parts…`, 2, '0 B');
+      const segmentProgress = ({ done, total: count, bytes }) => {
+        const pct = 2 + (done / count) * 90;
         setProgress(
-          `Downloading ${done} / ${total} parts…`,
+          `Downloading & converting ${done} / ${count} parts…`,
           pct,
           `${formatBytes(bytes)} downloaded`
         );
-      });
+      };
 
-      setProgress('Assembling video…', 80, formatBytes(chunks.reduce((n, c) => n + c.byteLength, 0)));
-      data = concatChunks(chunks);
-
-      // MP4 conversion (convert stage cannot be cancelled cleanly)
-      state.phase = 'convert';
-      setBusy(true);
-      setProgress('Converting to MP4…', 84, 'This is done locally in your browser.');
-
-      try {
-        data = await remuxToMp4(data, (statusText) => {
-          setProgress(statusText, 84, 'This is done locally in your browser.');
-        });
-        setProgress('Converting to MP4…', 97, 'Finalizing…');
-        extension = 'mp4';
-      } catch (err) {
-        console.warn('MP4 conversion failed, falling back to .ts', err);
-        extension = 'ts';
-        fallbackNote = 'MP4 conversion failed — the file was saved as .ts (plays in VLC/mpv).';
+      if (playlist.isFmp4) {
+        await streamFmp4ToSink(playlist, signal, sink, segmentProgress, ref);
+      } else {
+        try {
+          await streamHlsToMp4(playlist, signal, sink, segmentProgress, ref);
+        } catch (err) {
+          if (err?.name === 'AbortError' || signal.aborted) throw err;
+          if (sink.kind !== 'blob') throw err;
+          console.warn('MP4 conversion failed, falling back to .ts', err);
+          await sink.abort();
+          sink = null;
+          filename = `${baseName}.ts`;
+          sink = await createFileSink(filename, { preferStreaming: false });
+          await streamHlsToTs(playlist, signal, sink, segmentProgress, ref);
+          fallbackNote = 'MP4 conversion failed — the file was saved as .ts (plays in VLC/mpv).';
+        }
       }
     }
 
-    const filename = `${safeFilename(state.video.title)}.${extension}`;
-    setProgress('Saving file…', 99, filename);
-    const blob = new Blob([data], {
-      type: extension === 'mp4' ? 'video/mp4' : 'video/mp2t',
-    });
-    saveBlob(blob, filename);
+    setProgress('Finishing…', 97, filename);
+    const result = await sink.close();
+    sinkClosed = true;
 
-    const sizeText = formatBytes(blob.size);
-    setProgress(
-      'Download ready — if it did not start, use the Save button',
-      100,
-      fallbackNote ? `${filename} · ${sizeText} — ${fallbackNote}` : `${filename} · ${sizeText}`,
-      'done'
-    );
+    const sizeText = formatBytes(result.size);
+    const detail = fallbackNote
+      ? `${result.filename} · ${sizeText} — ${fallbackNote}`
+      : `${result.filename} · ${sizeText}`;
+
+    if (result.direct) {
+      setProgress(`Saved ${result.filename}`, 100, detail, 'done');
+    } else {
+      setProgress(
+        'Download ready — if it did not start, use the Save button',
+        100,
+        detail,
+        'done'
+      );
+    }
   } catch (err) {
+    if (!sinkClosed && sink) {
+      try {
+        await sink.abort();
+      } catch {
+        /* ignore */
+      }
+    }
     if (err?.name === 'AbortError' || signal.aborted) {
       resetProgress();
       showError('');

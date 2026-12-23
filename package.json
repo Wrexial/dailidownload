@@ -2,7 +2,7 @@
   "name": "dailidownload",
   "version": "1.0.0",
   "private": true,
-  "description": "Ad-free Dailymotion video downloader (Netlify site + functions)",
+  "description": "Ad-free video downloader for Dailymotion and most video sites (Netlify site + functions)",
   "scripts": {
     "dev": "netlify dev",
     "deploy": "netlify deploy --no-build --prod"
